@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+SCRIPT="$(dirname "$0")/../sprig.nu"
+exec nu "$SCRIPT" "$@"
