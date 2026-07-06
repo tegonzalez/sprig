@@ -23,7 +23,7 @@ export def store-save [store: record] {
     mv --force $tmp $path
 }
 
-def store-path [] {
+export def store-path [] {
     if ($env | get --optional SPRIG_STORE | is-not-empty) {
         $env.SPRIG_STORE
     } else {

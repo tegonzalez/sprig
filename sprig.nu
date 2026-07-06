@@ -12,7 +12,7 @@ use ./ot.nu *
 def sprig-spec [] {
     {
         name:             "🌱sprig"
-        description:      "Ephemeral hierarchical key-value store for multi-agent AI workflows"
+        description:      "Ephemeral ordered object-tree store. State is location; insertion order is preserved. Use ! to chain commands atomically when any command mutates and as a lock-free snapshot when all commands read. @ expands in key segments to YYMMDD-HHmmss with suffixes on collision; ^ controls head/before-anchor placement. cat-lock levels 0/1/2 gate broad cat reads with -F/-FF force. rm moves recoverable content to _trash. SPRIG_STORE selects the store file; SPRIG_WRITE_SCOPE confines mutating command targets."
         fallback_command: "prop"
         global_flags: [
             {name: format,  short: f, value: "fmt",                  description: "Output format: rich | utf8 | plain | text | json  (default: rich on TTY, text otherwise)"}
@@ -21,7 +21,7 @@ def sprig-spec [] {
         ]
         commands: [
             {name: "lf",   args: ["pat?"], flags: [{name: head, short: n, value: "n", description: "Limit output to first N rows"}, {name: type, short: t, default: "md-table", description: "Render type: md-table | table | md | tree (default: md-table)"}], description: "List or filter store entries; trailing / descends one level and groups children per matched parent; :expr post-filters by value"}
-            {name: "cat",  args: ["path?"], flags: [{name: force, short: F, bool: true, counted: true, description: "Force cat through lock level 1 (-F, --force) or level 2 (-FF)"}], description: "Render subtree as markdown"}
+            {name: "cat",  args: ["path?"], flags: [{name: force, short: F, bool: true, counted: true, description: "Force cat through lock level 1 (-F, --force) or level 2 (-FF)"}, {name: depth, value: "n", description: "Limit subtree rendering depth (n=1: target's own value plus immediate children's values only)"}], description: "Render subtree as markdown"}
             {name: "cat-lock", args: ["path", "level?"], flags: [{name: clear, bool: true, description: "Clear cat lock"}], description: "Display, set, or clear cat lock level 0 | 1 | 2"}
             {name: "rm",   args: ["path"],       description: "Move to _trash (branch: trailing slash)"}
             {name: "mv",   args: ["src", "dst"], flags: [{name: "lock-level", short: l, value: "0|1|2", description: "Set or clear cat lock on destination branch (0 clears)"}], description: "Move src. dst/ moves into existing container (src basename); dst (no slash) exact-relocates to that path (parent must exist, target must not); [newname]^[anchor] on last segment renames and positions"}
@@ -29,6 +29,7 @@ def sprig-spec [] {
 
             {name: "md",   args: ["key"],   flags: [{name: key, short: k, value: "key", description: "Override branch key for the H1 heading; H1 body becomes branch description"}, {name: "lock-level", short: l, value: "0|1|2", description: "Set or clear cat lock on imported branch (0 clears)"}], description: "Import stdin markdown as nested keys under key"}
             {name: "prop", args: ["token"], flags: [{name: "lock-level", short: l, value: "0|1|2", description: "Set or clear cat lock on set-form branch target (0 clears)"}], description: "Set (key=value, ^key=value for head-insert) or read (key) a property"}
+            {name: "status", args: [], flags: [{name: sources, value: "dir", description: "Compare ops/templates/guides source/imported-at metadata against source-file mtimes under dir"}], description: "Bounded store health report: size, trash ratio, root entry counts, cat-lock levels, optional catalog-drift"}
         ]
     }
 }
@@ -132,11 +133,16 @@ def print-lf-json [scope: string, cat_lock: int, rows: list, groups: any = null]
     print ($dto | to json --indent 2)
 }
 
-def fold-to-spec [k: string, v: any, depth: int = 1, cat_path: any = null, store: any = null] {
+# max_depth (null = unlimited, preserves prior behavior) bounds subtree rendering:
+# max_depth=1 renders the root's own value plus immediate children's values only
+# (children render with no further children of their own). Depth limiting never
+# bypasses cat-lock: label styling/lock lookups still run at every rendered node.
+def fold-to-spec [k: string, v: any, depth: int = 1, cat_path: any = null, store: any = null, max_depth: any = null] {
     let is_branch = (($v | describe) =~ "^record")
     let body_raw = if $is_branch { $v | transpose ck cv | where ck == "" | if ($in | is-empty) { "" } else { first | get cv } } else { $v | into string }
     let body = if ($body_raw | describe) =~ "^record" { "" } else { $body_raw | into string }
-    let kids = if $is_branch {
+    let depth_exhausted = ($max_depth != null) and ($depth >= (1 + $max_depth))
+    let kids = if $is_branch and not $depth_exhausted {
         $v | transpose ck cv | where ck != "" | each {|r|
             let child_path = if $cat_path == null {
                 null
@@ -145,7 +151,7 @@ def fold-to-spec [k: string, v: any, depth: int = 1, cat_path: any = null, store
             } else {
                 $"($cat_path)/($r.ck)"
             }
-            fold-to-spec $r.ck $r.cv ($depth + 1) $child_path $store
+            fold-to-spec $r.ck $r.cv ($depth + 1) $child_path $store $max_depth
         }
     } else { [] }
     # Simple logical-node: plain string label; rope md handles heading styling.
@@ -208,7 +214,16 @@ def strip-kind [verbose: bool] {
 }
 
 def norm-path [raw: string] {
-    $raw | str trim --right --char "/"
+    ot-normalize-path $raw
+}
+
+def norm-path-segs [raw: string] {
+    let clean = (norm-path $raw)
+    if ($clean | is-empty) { [] } else { $clean | split row "/" }
+}
+
+def segs-path [segs: list] {
+    if ($segs | is-empty) { "" } else { $segs | str join "/" }
 }
 
 # Canonical BFS walk over the store guided by pat v2 match/expand annotations.
@@ -435,6 +450,16 @@ def lf-impl [dto: record, global: record, store: record] {
     })
 }
 
+def cat-depth-arg [dto: record] {
+    let raw = ($dto.flags | get --optional depth)
+    if $raw == null { return null }
+    let n = ($raw | into int)
+    if $n < 1 {
+        error make {msg: $"invalid-depth: depth must be >= 1, got ($n)"}
+    }
+    $n
+}
+
 def cat-impl [dto: record, global: record, store: record] {
     let path = if $dto.args.path != null { norm-path $dto.args.path } else { null }
     let max_lock = (ot-cat-lock-max ($path | default "") $store).output
@@ -442,16 +467,17 @@ def cat-impl [dto: record, global: record, store: record] {
     if $force < $max_lock {
         error make {msg: $"cat-locked: requested force ($force) is below cat lock level ($max_lock)"}
     }
+    let max_depth = (cat-depth-arg $dto)
     let node = (ot-cat $store $path)
     # Build logical-node tree from the store node, then render via rope md + render walk.
     let logical = if (($node | describe) =~ "^record") {
         if $path != null {
             # Scoped cat: fold the branch rooted at path as a single logical-node tree.
             let key = ($path | split row "/" | last)
-            [(fold-to-spec $key $node 1 $path $store)]
+            [(fold-to-spec $key $node 1 $path $store $max_depth)]
         } else {
             # Full-store cat: each top-level key becomes its own logical-node tree.
-            $node | transpose k v | where k != "" | each {|r| fold-to-spec $r.k $r.v 1 $r.k $store}
+            $node | transpose k v | where k != "" | each {|r| fold-to-spec $r.k $r.v 1 $r.k $store $max_depth}
         }
     } else {
         # Scalar leaf: wrap in a single logical-node so rope md can render it.
@@ -480,6 +506,143 @@ def cat-lock-impl [dto: record, global: record, store: record] {
     }
     let level = ($level_arg | into int)
     (ot-cat-lock-set $path $level $store).store
+}
+
+# ── status ───────────────────────────────────────────────────────────────────
+
+def status-store-size [] {
+    let path = (store-path)
+    if not ($path | path exists) { return 0 }
+    (ls -l $path | get size | first | into int)
+}
+
+def status-store-memory-size [store: record] {
+    $store | to json --indent 2 | into binary | bytes length
+}
+
+def status-json-byte-size [node: any] {
+    ($node | to json --indent 0 | into binary | bytes length)
+}
+
+# Top-level roots visible via ot-ls (excludes "_"-prefixed roots like _trash/_sprig).
+def status-top-roots [store: record] {
+    try { ot-ls $store } catch {|_| []}
+}
+
+def status-root-report [store: record] {
+    (status-top-roots $store) | each {|r|
+        let key = ($r.key | str trim --right --char "/")
+        let is_branch = ($r.kind == "branch")
+        let count = if $is_branch { (try { ot-ls $store $key | length } catch {|_| 0}) } else { 0 }
+        let lock = (ot-cat-lock-get $key $store).output
+        {root: $key, kind: $r.kind, entries: $count, cat_lock: $lock}
+    }
+}
+
+# ops/<name>/source/{imported-at,path}, templates/source/{imported-at,path},
+# guides/<name>/source/{imported-at,path}: compare each against the mtime of
+# the source file (source/path, relative to --sources dir).
+def status-catalog-entries [store: record] {
+    let ops_entries = (try {
+        ot-ls $store "ops" | where kind == "branch" | each {|r|
+            let name = ($r.key | str trim --right --char "/")
+            {dest: $"ops/($name)", source_node: $"ops/($name)/source"}
+        }
+    } catch {|_| []})
+    let templates_entry = (try {
+        ot-get-node "templates/source" $store | if ($in != null) { [{dest: "templates", source_node: "templates/source"}] } else { [] }
+    } catch {|_| []})
+    let guides_entries = (try {
+        ot-ls $store "guides" | where kind == "branch" | each {|r|
+            let name = ($r.key | str trim --right --char "/")
+            {dest: $"guides/($name)", source_node: $"guides/($name)/source"}
+        }
+    } catch {|_| []})
+    $ops_entries ++ $templates_entry ++ $guides_entries
+}
+
+def status-catalog-drift [store: record, sources_dir: string] {
+    (status-catalog-entries $store) | each {|e|
+        let src_node = (try { ot-get-node $e.source_node $store } catch {|_| null})
+        if $src_node == null or not (($src_node | describe) =~ "^record") { return null }
+        let imported_at_raw = ($src_node | get --optional "imported-at" | default null)
+        let rel_path = ($src_node | get --optional "path" | default null)
+        if $imported_at_raw == null or $rel_path == null { return null }
+        let imported_at = (try { $imported_at_raw | into datetime } catch {|_| null})
+        let src_file = ($sources_dir | path join $rel_path)
+        if not ($src_file | path exists) {
+            return {dest: $e.dest, source_path: $rel_path, status: "source-missing", imported_at: $imported_at_raw, source_mtime: null}
+        }
+        let mtime = (ls -l $src_file | get modified | first)
+        if $imported_at == null {
+            return {dest: $e.dest, source_path: $rel_path, status: "imported-at-unparseable", imported_at: $imported_at_raw, source_mtime: ($mtime | into string)}
+        }
+        let drifted = ($mtime > $imported_at)
+        {
+            dest: $e.dest
+            source_path: $rel_path
+            status: (if $drifted { "stale" } else { "current" })
+            imported_at: $imported_at_raw
+            source_mtime: ($mtime | format date "%Y-%m-%dT%H:%M:%SZ")
+        }
+    } | where {|x| $x != null}
+}
+
+def status-report [dto: record, store: record, use_memory_size: bool] {
+    let total_size = if $use_memory_size { status-store-memory-size $store } else { status-store-size }
+    let trash_node = (try { ot-get-node "_trash" $store } catch {|_| null})
+    let trash_size = if $trash_node == null { 0 } else { status-json-byte-size $trash_node }
+    let trash_ratio = if $total_size == 0 { 0.0 } else { ($trash_size | into float) / ($total_size | into float) }
+
+    let report = {
+        store_path: (store-path)
+        store_size_bytes: $total_size
+        trash_size_bytes: $trash_size
+        trash_ratio: $trash_ratio
+        roots: (status-root-report $store)
+    }
+
+    let sources_dir = ($dto.flags | get --optional sources)
+    if $sources_dir != null {
+        $report | insert catalog_drift (status-catalog-drift $store $sources_dir)
+    } else {
+        $report
+    }
+}
+
+def status-report-to-logical [report: record] {
+    let summary_fields = {
+        store_path: $report.store_path
+        store_size_bytes: ($report.store_size_bytes | into string)
+        trash_size_bytes: ($report.trash_size_bytes | into string)
+        trash_ratio: ($report.trash_ratio * 100 | math round --precision 2 | into string | $"($in)%")
+    }
+    let summary_node = {label: {key: "store"}, fields: $summary_fields, children: []}
+
+    let root_rows = ($report.roots | each {|r|
+        {label: {key: $r.root}, fields: {kind: $r.kind, entries: ($r.entries | into string), cat_lock: ($r.cat_lock | into string)}}
+    })
+    let roots_node = {label: {key: "roots"}, fields: {}, children: $root_rows}
+
+    let base = [$summary_node, $roots_node]
+    if ("catalog_drift" in ($report | columns)) {
+        let drift_rows = ($report.catalog_drift | each {|d|
+            {label: {key: $d.dest}, fields: {status: $d.status, source_path: $d.source_path, imported_at: ($d.imported_at | default ""), source_mtime: ($d.source_mtime | default "")}}
+        })
+        $base ++ [{label: {key: "catalog-drift"}, fields: {}, children: $drift_rows}]
+    } else {
+        $base
+    }
+}
+
+def status-impl [dto: record, global: record, store: record, use_memory_size: bool] {
+    let report = (status-report $dto $store $use_memory_size)
+    if $global.format == "json" {
+        print ($report | to json --indent 2)
+        return
+    }
+    let fmt_cfg = if $global.format != null { {format: $global.format} } else { {} }
+    print ((status-report-to-logical $report) | rope md | render walk $fmt_cfg)
 }
 
 def apply-command-lock-level [dto: record, store: record, target: string] {
@@ -515,6 +678,108 @@ def apply-command-lock-level [dto: record, store: record, target: string] {
     } else {
         (ot-cat-lock-set $target $level $store).store
     }
+}
+
+# ── SPRIG_WRITE_SCOPE guard ──────────────────────────────────────────────────
+#
+# When $env.SPRIG_WRITE_SCOPE is set (colon-separated store-path prefixes),
+# every mutating command's target path(s) must fall under at least one allowed
+# prefix. Reads are unrestricted; this guard is never consulted for read-only
+# dispatch. Absent the env var, behavior is unchanged (guard is a no-op).
+
+# Parse SPRIG_WRITE_SCOPE into a list of normalized prefix strings ("" = whole store).
+def write-scope-prefixes [] {
+    let raw = ($env | get --optional SPRIG_WRITE_SCOPE | default "")
+    if ($raw | is-empty) { return null }
+    $raw | split row ":" | each {|p| norm-path $p}
+}
+
+# True when path (a normalized store path, "" = root) is under prefix (also normalized, "" = root).
+def path-under-prefix [path: string, prefix: string] {
+    if ($prefix | is-empty) { return true }
+    if $path == $prefix { return true }
+    $path | str starts-with $"($prefix)/"
+}
+
+def path-in-scopes [path: string, prefixes: list] {
+    let clean = (norm-path ($path | default ""))
+    $prefixes | any {|p| path-under-prefix $clean $p}
+}
+
+# Resolve the mv/cp destination target path for scope-checking, matching the
+# same final-key resolution mv-impl/cp-impl use so the guard checks the actual
+# write location, not the raw dst token.
+def write-scope-mv-cp-target [dto: record, store: record, cp_store_check: bool] {
+    let src = (norm-path $dto.args.src)
+    let dst = $dto.args.dst
+    try {
+        resolve-mv-cp-final-key $src $dst $store $cp_store_check
+    } catch {|_|
+        # Resolution errors (e.g. dst container missing) are the impl's concern;
+        # fall back to the raw dst token so the guard still has something to check.
+        norm-path $dst
+    }
+}
+
+# Compute the list of target paths a mutating dto will write to, for scope
+# validation. Returns a list of normalized store paths ("" = root).
+def write-scope-targets [dto: record, store: record] {
+    match $dto.command {
+        "md" => {
+            let raw = ($dto.args | get --optional key | default "")
+            let stripped = ($raw | str replace --regex '^\^' '')
+            [(norm-path $stripped)]
+        }
+        "prop" => {
+            let token = ($dto.args | get --optional token | default "")
+            let eq_idx = ($token | str index-of "=")
+            if $eq_idx >= 0 {
+                let lhs = ($token | str substring 0..<$eq_idx | str replace --regex '^\^' '')
+                [(norm-path $lhs)]
+            } else { [] }
+        }
+        "mv" => {
+            [
+                (norm-path $dto.args.src)
+                (write-scope-mv-cp-target $dto $store false)
+            ]
+        }
+        "cp" => {
+            [
+                (norm-path $dto.args.src)
+                (write-scope-mv-cp-target $dto $store true)
+            ]
+        }
+        "rm" => {
+            [(norm-path $dto.args.path)]
+        }
+        "cat-lock" => {
+            [(norm-path $dto.args.path)]
+        }
+        _ => []
+    }
+}
+
+# Validate one dto against the configured write scopes. No-op when
+# SPRIG_WRITE_SCOPE is unset. Raises write-scope-denied on violation, naming
+# the offending path and the allowed scopes — callers must not have mutated
+# the store yet when this runs.
+def check-write-scope [dto: record, store: record] {
+    if not (dto-mutates $dto) { return }
+    let prefixes = (write-scope-prefixes)
+    if $prefixes == null { return }
+    let targets = (write-scope-targets $dto $store)
+    for t in $targets {
+        if not (path-in-scopes $t $prefixes) {
+            let shown = if ($t | is-empty) { "/" } else { $t }
+            let scopes_shown = ($prefixes | each {|p| if ($p | is-empty) { "/" } else { $p }} | str join ":")
+            error make {msg: $"write-scope-denied: '($shown)' is outside SPRIG_WRITE_SCOPE \(allowed: ($scopes_shown)\)"}
+        }
+    }
+}
+
+def check-chain-write-scope [chain: list, store: record] {
+    for dto in $chain { check-write-scope $dto $store }
 }
 
 def trash-dst-template [raw: string] {
@@ -553,43 +818,94 @@ def rm-impl [dto: record, global: record, store: record] {
     (ot-mv $src $dst $store_with_trash).store
 }
 
+# Compute the final resolved destination key for mv/cp's ten dst forms.
+# Shared by mv-impl, cp-impl, and the write-scope guard so all three agree on
+# "the actual destination path" without duplicating the resolution logic.
+# --cp-store-check: when dst has no trailing slash/caret, cp additionally
+# consults the store to disambiguate exact-copy vs into-container (mv has no
+# such ambiguity: no trailing slash/caret is always exact-relocate).
+def resolve-mv-cp-final-key [src: string, dst: string, store: record, cp_store_check: bool] {
+    let src_segs = (norm-path-segs $src)
+    let src_final = ($src_segs | last)
+    let src_parent_segs = ($src_segs | drop)
+    let dst_path = if ($dst | str starts-with "/") {
+        $dst | str replace --regex '^/+' ''
+    } else {
+        $dst
+    }
+    let dst_trailing_slash = ($dst_path | str ends-with "/")
+    let dst_clean = ($dst_path | str trim --right --char "/")
+    let dst_raw_segs = if ($dst_clean | is-empty) { [] } else { $dst_clean | split row "/" }
+    let dst_last_has_caret = (not ($dst_raw_segs | is-empty)) and (($dst_raw_segs | last) | str contains "^")
+    let dst_caret_left = if $dst_last_has_caret {
+        $dst_raw_segs | last | split row "^" | first
+    } else { "" }
+    let dst_caret_right = if $dst_last_has_caret {
+        let parts = ($dst_raw_segs | last | split row "^")
+        if ($parts | length) > 1 { $parts | skip 1 | str join "^" } else { "" }
+    } else { "" }
+    let dst_bare_caret = $dst_last_has_caret and ($dst_raw_segs | length) == 1 and ($dst_caret_left != "..")
+    let dst_norm_segs = if $dst_last_has_caret {
+        if ($dst_caret_left | is-empty) {
+            $dst_raw_segs | drop
+        } else {
+            ($dst_raw_segs | drop) | append $dst_caret_left
+        }
+    } else {
+        $dst_raw_segs
+    }
+    let dst_has_dotdot = ($dst_norm_segs | any {|seg| $seg == ".."})
+    let dst_resolved_plain = if $dst_has_dotdot {
+        norm-path-segs (segs-path ($src_parent_segs | append $dst_norm_segs))
+    } else {
+        norm-path-segs (segs-path $dst_norm_segs)
+    }
+    let dst_resolved_segs = if $dst_last_has_caret {
+        if ($dst_caret_left | is-empty) {
+            $dst_resolved_plain | append $"^($dst_caret_right)"
+        } else {
+            if ($dst_resolved_plain | is-empty) {
+                [$"($dst_caret_left)^($dst_caret_right)"]
+            } else {
+                let last_seg = ($dst_resolved_plain | last)
+                ($dst_resolved_plain | drop) | append $"($last_seg)^($dst_caret_right)"
+            }
+        }
+    } else {
+        $dst_resolved_plain
+    }
+
+    let dst_last = if ($dst_resolved_segs | is-empty) { "" } else { $dst_resolved_segs | last }
+    if ($dst_last | str contains "^") {
+        let dst_container_segs = ($dst_resolved_segs | drop)
+        let split_parts = ($dst_last | split row "^")
+        let result_key_raw = ($split_parts | first)
+        let result_key = if ($result_key_raw | is-empty) { $src_final } else { $result_key_raw }
+        let resolved_container_segs = if $cp_store_check {
+            if ($dst_container_segs | is-empty) { $src_parent_segs } else { $dst_container_segs }
+        } else {
+            if $dst_bare_caret { $src_parent_segs } else { $dst_container_segs }
+        }
+        return (segs-path ($resolved_container_segs | append $result_key))
+    }
+
+    if not $dst_trailing_slash and not $dst_has_dotdot {
+        if $cp_store_check {
+            let dst_node = (ot-get-node (segs-path $dst_resolved_segs) $store)
+            if (($dst_node | describe) =~ "^record") {
+                return (segs-path ($dst_resolved_segs | append $src_final))
+            }
+        }
+        return (segs-path $dst_resolved_segs)
+    }
+
+    segs-path ($dst_resolved_segs | append $src_final)
+}
+
 def mv-impl [dto: record, global: record, store: record] {
     let src = (norm-path $dto.args.src)
     let dst = $dto.args.dst
-    let src_final = ($src | split row "/" | last)
-    let src_parent_segs = ($src | split row "/" | drop)
-    let src_parent = if ($src_parent_segs | is-empty) { "" } else { $src_parent_segs | str join "/" }
-    let dst_clean = ($dst | str trim --right --char "/")
-    let dst_segs = ($dst_clean | split row "/")
-    let last_seg = if ($dst_segs | is-empty) { "" } else { $dst_segs | last }
-    # Compute the final displayed path based on dst form:
-    # - "container/newname^[anchor]": result key = container/newname
-    # - "container/^[anchor]": result key = container/src_final
-    # - "newname^[anchor]" (no slash in dst): container derived from src parent; result = src_parent/newname
-    # - "^[anchor]" (no slash in dst): container derived from src parent; result = src_parent/src_final
-    # - Normal "container/...": result key = container/src_final (basename preserved)
-    let final_key = if ($last_seg | str contains "^") {
-        let caret_left = ($last_seg | split row "^" | first)
-        let result_key = if ($caret_left | is-empty) { $src_final } else { $caret_left }
-        let container_segs = ($dst_segs | drop)
-        let container = if ($container_segs | is-empty) {
-            # No slash in dst — derive container from src's parent path
-            $src_parent
-        } else {
-            $container_segs | str join "/"
-        }
-        if ($container | is-empty) {
-            $result_key
-        } else {
-            $"($container)/($result_key)"
-        }
-    } else if ($dst_clean | is-empty) {
-        $src_final
-    } else if ($dst | str ends-with "/") {
-        $"($dst_clean)/($src_final)"
-    } else {
-        $dst_clean
-    }
+    let final_key = (resolve-mv-cp-final-key $src $dst $store false)
     let result = (ot-mv $src $dst $store)
     let final_store = (apply-command-lock-level $dto $result.store $final_key)
     print $"---\n($final_key)"
@@ -599,30 +915,7 @@ def mv-impl [dto: record, global: record, store: record] {
 def cp-impl [dto: record, global: record, store: record] {
     let src = (norm-path $dto.args.src)
     let dst = $dto.args.dst
-    let src_final = ($src | split row "/" | last)
-    let src_parent_segs = ($src | split row "/" | drop)
-    let src_parent = if ($src_parent_segs | is-empty) { "" } else { $src_parent_segs | str join "/" }
-    let dst_clean = ($dst | str trim --right --char "/")
-    let dst_segs = ($dst_clean | split row "/")
-    let last_seg = if ($dst_segs | is-empty) { "" } else { $dst_segs | last }
-    let final_key = if ($last_seg | str contains "^") {
-        let caret_left = ($last_seg | split row "^" | first)
-        let result_key = if ($caret_left | is-empty) { $src_final } else { $caret_left }
-        let container_segs = ($dst_segs | drop)
-        let container = if ($container_segs | is-empty) { $src_parent } else { $container_segs | str join "/" }
-        if ($container | is-empty) { $result_key } else { $"($container)/($result_key)" }
-    } else if ($dst_clean | is-empty) {
-        $src_final
-    } else if ($dst | str ends-with "/") {
-        $"($dst_clean)/($src_final)"
-    } else {
-        let dst_node = (ot-get-node $dst_clean $store)
-        if (($dst_node | describe) =~ "^record") {
-            $"($dst_clean)/($src_final)"
-        } else {
-            $dst_clean
-        }
-    }
+    let final_key = (resolve-mv-cp-final-key $src $dst $store true)
     let result = (ot-cp $src $dst $store)
     let final_store = (apply-command-lock-level $dto $result.store $final_key)
     print $"---\n($final_key)"
@@ -755,6 +1048,7 @@ def dto-mutates [dto: record] {
     match $dto.command {
         "lf" => false
         "cat" => false
+        "status" => false
         "cat-lock" => {
             (($dto.flags | get --optional clear | default false) == true) or (($dto.args | get --optional level | default null) != null)
         }
@@ -843,18 +1137,27 @@ def expand-chain-at-placeholders [chain: list, store: record] {
 }
 
 def execute-chain [chain: list, global: record, store: record, stdin: any] {
-    $chain | reduce --fold $store {|dto store|
+    let final = ($chain | reduce --fold {store: $store, dirty: false} {|dto state|
+        let store = $state.store
         match $dto.command {
-            "lf"       => { lf-impl       $dto $global $store; $store }
-            "cat"      => { cat-impl      $dto $global $store; $store }
-            "cat-lock" => { cat-lock-impl $dto $global $store }
-            "rm"       => { rm-impl       $dto $global $store }
-            "mv"       => { mv-impl       $dto $global $store }
-            "cp"       => { cp-impl       $dto $global $store }
-            "md"       => { md-impl       $dto $global $store $stdin }
-            "prop"     => { prop-impl $dto $global $store $stdin }
+            "lf"       => { lf-impl       $dto $global $store; $state }
+            "cat"      => { cat-impl      $dto $global $store; $state }
+            "cat-lock" => {
+                let next = (cat-lock-impl $dto $global $store)
+                {store: $next, dirty: ($state.dirty or (dto-mutates $dto))}
+            }
+            "rm"       => { {store: (rm-impl $dto $global $store), dirty: true} }
+            "mv"       => { {store: (mv-impl $dto $global $store), dirty: true} }
+            "cp"       => { {store: (cp-impl $dto $global $store), dirty: true} }
+            "md"       => { {store: (md-impl $dto $global $store $stdin), dirty: true} }
+            "prop"     => {
+                let next = (prop-impl $dto $global $store $stdin)
+                {store: $next, dirty: ($state.dirty or (dto-mutates $dto))}
+            }
+            "status"   => { status-impl $dto $global $store $state.dirty; $state }
         }
-    }
+    })
+    $final.store
 }
 
 # Direct-invocation entry point: `nu sprig.nu arg1 arg2 …`
@@ -904,6 +1207,7 @@ export def run-sprig [argv: list<string>] {
             store-transaction {
                 let store = store-load
                 let expanded_chain = (expand-chain-at-placeholders $chain $store)
+                check-chain-write-scope $expanded_chain $store
                 let final_store = (execute-chain $expanded_chain $global $store $stdin)
                 store-save $final_store
             }

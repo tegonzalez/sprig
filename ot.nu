@@ -104,6 +104,15 @@ def normalize-branch-path [path: string] {
     ensure-storage-key-segs $segs
 }
 
+export def ot-normalize-path [path: string] {
+    let segs = (normalize-branch-path $path)
+    if ($segs | is-empty) {
+        ""
+    } else {
+        $segs | str join "/"
+    }
+}
+
 def cat-lock-level [node: any] {
     if not (($node | describe) =~ "^int") {
         return 0

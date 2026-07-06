@@ -42,6 +42,30 @@ def sprig-raw-complete [store: string, ...args: string] {
     $out
 }
 
+# Like sprig-raw, but merges extra env vars (e.g. SPRIG_WRITE_SCOPE)
+# on top of SPRIG_STORE for one invocation.
+def sprig-env [store: string, extra_env: record, ...args: string] {
+    let nu_list = ($args | each {|a| $"\"($a | str replace --all '\\' '\\\\' | str replace --all '"' '\\"')\"" } | str join " ")
+    let nu_list = $"[($nu_list)]"
+    let tmp = (mktemp --suffix ".nu")
+    $"use \"($sprig_nu)\" run-sprig\nrun-sprig ($nu_list)\n" | save --force $tmp
+    let env_rec = ({SPRIG_STORE: $store} | merge $extra_env)
+    let out = (with-env $env_rec { ^nu $tmp })
+    rm -f $tmp
+    $out
+}
+
+def sprig-env-complete [store: string, extra_env: record, ...args: string] {
+    let nu_list = ($args | each {|a| $"\"($a | str replace --all '\\' '\\\\' | str replace --all '"' '\\"')\"" } | str join " ")
+    let nu_list = $"[($nu_list)]"
+    let tmp = (mktemp --suffix ".nu")
+    $"use \"($sprig_nu)\" run-sprig\nrun-sprig ($nu_list)\n" | save --force $tmp
+    let env_rec = ({SPRIG_STORE: $store} | merge $extra_env)
+    let out = (with-env $env_rec { ^nu $tmp | complete })
+    rm -f $tmp
+    $out
+}
+
 def cases [] { [
 
     # ── set form (sprig key=value) ────────────────────────────────────────────
@@ -874,6 +898,265 @@ def cases [] { [
      }}
      input: null
      expected: "first release"
+     runner: "value"}
+
+    # ── user-authored marker idiom ───────────────────────────────────────────
+
+    {name: "cli-marker-01-chain-can-write-user-authored-claimed-at-marker"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task/item=one"
+         sprig $s "working/seed=x"
+         sprig $s "mv" "todos/task" "working/" "!" "working/task/claimed-at/@=manual"
+         let store = (open --raw $s | from json)
+         let task = ($store | get working | get task)
+         let marker = ($task | get claimed-at)
+         let marker_key = ($marker | columns | where {|k| $k != ""} | first)
+         [($task | get item) ($marker | get $marker_key)]
+     }}
+     input: null
+     expected: ["one" "manual"]
+     runner: "value"}
+
+    # ── SPRIG_WRITE_SCOPE guard ───────────────────────────────────────────────
+
+    {name: "cli-scope-01-unset-env-behaves-as-before"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task=hello"
+         sprig $s "todos/task" | str trim
+     }}
+     input: null
+     expected: "hello"
+     runner: "value"}
+
+    {name: "cli-scope-02-write-inside-scope-succeeds"
+     iut: {|_| with-store {|s|
+         sprig-env $s {SPRIG_WRITE_SCOPE: "todos"} "todos/task=hello"
+         sprig $s "todos/task" | str trim
+     }}
+     input: null
+     expected: "hello"
+     runner: "value"}
+
+    {name: "cli-scope-03-set-form-write-outside-scope-fails-and-store-untouched"
+     iut: {|_| with-store {|s|
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "todos"} "working/x=nope")
+         let store_missing = (not ($s | path exists))
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied") $store_missing]
+     }}
+     input: null
+     expected: [true true true]
+     runner: "value"}
+
+    {name: "cli-scope-04-md-outside-scope-fails"
+     iut: {|_| with-store {|s|
+         let tmp = (mktemp --suffix ".nu")
+         let sprig_nu = $sprig_nu
+         $"use \"($sprig_nu)\" run-sprig\nrun-sprig ['md' 'docs/guide']\n" | save --force $tmp
+         let result = (with-env {SPRIG_STORE: $s, SPRIG_WRITE_SCOPE: "todos"} { "# Title\nbody" | ^nu $tmp | complete })
+         rm -f $tmp
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied")]
+     }}
+     input: null
+     expected: [true true]
+     runner: "value"}
+
+    {name: "cli-scope-05-mv-src-outside-scope-fails"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task=hello"
+         sprig $s "working/seed=x"
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "working"} "mv" "todos/task" "working/")
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied")]
+     }}
+     input: null
+     expected: [true true]
+     runner: "value"}
+
+    {name: "cli-scope-06-mv-dst-outside-scope-fails"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task=hello"
+         sprig $s "working/seed=x"
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "todos"} "mv" "todos/task" "working/")
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied")]
+     }}
+     input: null
+     expected: [true true]
+     runner: "value"}
+
+    {name: "cli-scope-07-mv-both-sides-in-multi-prefix-scope-succeeds"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task=hello"
+         sprig $s "working/seed=x"
+         sprig-env $s {SPRIG_WRITE_SCOPE: "todos:working"} "mv" "todos/task" "working/"
+         sprig $s "working/task" | str trim
+     }}
+     input: null
+     expected: "hello"
+     runner: "value"}
+
+    {name: "cli-scope-08-rm-outside-scope-fails"
+     iut: {|_| with-store {|s|
+         sprig $s "working/task=hello"
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "todos"} "rm" "working/task")
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied") (sprig $s "working/task" | str trim)]
+     }}
+     input: null
+     expected: [true true "hello"]
+     runner: "value"}
+
+    {name: "cli-scope-09-cat-lock-set-outside-scope-fails"
+     iut: {|_| with-store {|s|
+         sprig $s "working/item=content"
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "todos"} "cat-lock" "working/" "1")
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied") (sprig $s cat-lock "working/" | str trim)]
+     }}
+     input: null
+     expected: [true true "0"]
+     runner: "value"}
+
+    {name: "cli-scope-10-reads-unrestricted-when-scope-set"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task=hello"
+         let lf_result  = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "working"} "lf")
+         let cat_result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "working"} "cat" "todos/")
+         let prop_result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "working"} "todos/task")
+         [$lf_result.exit_code $cat_result.exit_code $prop_result.exit_code]
+     }}
+     input: null
+     expected: [0 0 0]
+     runner: "value"}
+
+    {name: "cli-scope-11-cp-dst-outside-scope-fails-and-store-untouched"
+     iut: {|_| with-store {|s|
+         sprig $s "todos/task=hello"
+         sprig $s "working/seed=x"
+         let before = (open --raw $s)
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "todos"} "cp" "todos/task" "working/")
+         let after = (open --raw $s)
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied") ($before == $after)]
+     }}
+     input: null
+     expected: [true true true]
+     runner: "value"}
+
+    {name: "cli-scope-12-dotdot-set-form-cannot-escape-scope"
+     iut: {|_| with-store {|s|
+         let result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "todos"} "todos/../done=x")
+         let store_missing = (not ($s | path exists))
+         [($result.exit_code != 0) ($result.stderr | str contains "write-scope-denied") ($result.stderr | str contains "done") $store_missing]
+     }}
+     input: null
+     expected: [true true true true]
+     runner: "value"}
+
+    {name: "cli-scope-13-mv-cp-dotdot-final-key-aligns-scope-lock-and-output"
+     iut: {|_| with-store {|s|
+         sprig $s "a/task/item=one"
+         sprig $s "done/seed=x"
+         let mv_result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "a:done"} "mv" "a/task" "../done" "-l" "1")
+         let mv_value = (sprig $s "done/task/item" | str trim)
+         let mv_lock = (sprig $s cat-lock "done/task/" | str trim)
+
+         sprig $s "b/task/item=two"
+         sprig $s "copied/seed=x"
+         let cp_result = (sprig-env-complete $s {SPRIG_WRITE_SCOPE: "b:copied"} "cp" "b/task" "../copied" "-l" "1")
+         let cp_value = (sprig $s "copied/task/item" | str trim)
+         let cp_lock = (sprig $s cat-lock "copied/task/" | str trim)
+
+         [
+             $mv_result.exit_code
+             ($mv_result.stdout | str contains "done/task")
+             $mv_value
+             $mv_lock
+             $cp_result.exit_code
+             ($cp_result.stdout | str contains "copied/task")
+             $cp_value
+             $cp_lock
+         ]
+     }}
+     input: null
+     expected: [0 true "one" "1" 0 true "two" "1"]
+     runner: "value"}
+
+    # ── cat --depth ────────────────────────────────────────────────────────────
+
+    {name: "cli-depth-01-depth-1-renders-root-and-children-not-grandchildren"
+     iut: {|_| with-store {|s|
+         sprig $s "a=root-val"
+         sprig $s "a/b=b-val"
+         sprig $s "a/b/c=c-val"
+         let out = (sprig-raw $s "cat" "a/" "--depth" "1")
+         [($out | str contains "root-val") ($out | str contains "b-val") (not ($out | str contains "c-val"))]
+     }}
+     input: null
+     expected: [true true true]
+     runner: "value"}
+
+    {name: "cli-depth-02-depth-2-includes-grandchildren-not-great-grandchildren"
+     iut: {|_| with-store {|s|
+         sprig $s "a=root-val"
+         sprig $s "a/b=b-val"
+         sprig $s "a/b/c=c-val"
+         sprig $s "a/b/c/d=d-val"
+         let out = (sprig-raw $s "cat" "a/" "--depth" "2")
+         [($out | str contains "b-val") ($out | str contains "c-val") (not ($out | str contains "d-val"))]
+     }}
+     input: null
+     expected: [true true true]
+     runner: "value"}
+
+    {name: "cli-depth-03-omitted-flag-behaves-as-full-cat"
+     iut: {|_| with-store {|s|
+         sprig $s "a=root-val"
+         sprig $s "a/b/c/d=d-val"
+         let with_depth = (sprig $s cat "a/")
+         let no_depth_flag = (sprig-raw $s "cat" "a/")
+         $with_depth == $no_depth_flag
+     }}
+     input: null
+     expected: true
+     runner: "value"}
+
+    {name: "cli-depth-04-zero-is-rejected"
+     iut: {|_| with-store {|s|
+         sprig $s "a/b=val"
+         let result = (sprig-raw-complete $s "cat" "a/" "--depth" "0")
+         [($result.exit_code != 0) ($result.stderr | str contains "invalid-depth")]
+     }}
+     input: null
+     expected: [true true]
+     runner: "value"}
+
+    {name: "cli-depth-05-composes-with-cat-lock-still-blocks-unforced"
+     iut: {|_| with-store {|s|
+         sprig $s "a/b/c=val"
+         sprig $s cat-lock "a/" "1"
+         let result = (sprig-raw-complete $s "cat" "a/" "--depth" "1")
+         [$result.exit_code ($result.stderr | str contains "cat-locked")]
+     }}
+     input: null
+     expected: [2 true]
+     runner: "value"}
+
+    {name: "cli-depth-06-composes-with-force-still-depth-limited"
+     iut: {|_| with-store {|s|
+         sprig $s "a/b/c=val"
+         sprig $s cat-lock "a/" "1"
+         let out = (sprig-raw $s "cat" "a/" "--depth" "1" "-F")
+         [($out | str contains "## b") (not ($out | str contains "### c"))]
+     }}
+     input: null
+     expected: [true true]
+     runner: "value"}
+
+    {name: "cli-depth-07-full-store-cat-respects-depth"
+     iut: {|_| with-store {|s|
+         sprig $s "x=root-x"
+         sprig $s "x/y/z=deep-z"
+         let out = (sprig-raw $s "cat" "--depth" "1")
+         [($out | str contains "root-x") ($out | str contains "y") (not ($out | str contains "deep-z"))]
+     }}
+     input: null
+     expected: [true true true]
      runner: "value"}
 
 ] }

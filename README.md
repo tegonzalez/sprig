@@ -57,7 +57,7 @@ sprig key="user@host.com"        # value stored literally unchanged
 
 ## Commands
 
-The portable executable is `sprig`; examples use that name. The user-facing display name is `🌱sprig`. Environments that want the Unicode command name can use the optional wrapper at `sprig/bin/🌱sprig`, which delegates to `sprig/bin/sprig`.
+The portable executable is `sprig`; examples use that name. The user-facing display name is `🌱sprig`. Environments that want the Unicode command name can use the optional wrapper at `sprig/bin/sprig`, which delegates to `sprig/sprig.nu`.
 
 The CLI parses three forms:
 
@@ -68,7 +68,7 @@ The CLI parses three forms:
 | `sprig path` | read (bare path) |
 | `sprig <command> [args]` | command dispatch |
 
-Reserved command names: `lf`, `cat`, `rm`, `mv`, `cp`, `md`, `prop`.
+Reserved command names: `lf`, `cat`, `rm`, `mv`, `cp`, `md`, `prop`, `cat-lock`, `status`.
 
 ### Chaining
 
@@ -164,7 +164,7 @@ No pat: full tree. For large stores, prefer scoping to one branch instead of dum
 
 `pat` follows the same pat-spec rules as `lf`: `scope` or `scope/` scopes to a subtree, `:expr` post-filters rendered lines by value substring.
 
-Cat-locks can protect branches from accidental broad export. Cat-lock levels are `0`, `1`, and `2`; level `0` is unlocked. Human `lf` and forced `cat` output mark locked branch labels through format-aware `rstr`/`rope` values before rendering. `rich` and `utf8` use `🔒` for level `1` and `🔒🔒` for level `2`; `plain` and `text` use ASCII markers `[cat-lock:1]` and `[cat-lock:2]`; JSON never uses display glyphs or marker text.
+Cat-locks can protect branches from accidental broad export. A branch's persistent locked or unlocked state is its cat-lock metadata level. Cat-lock levels are `0`, `1`, and `2`; level `0` is unlocked. Human `lf` and forced `cat` output mark locked branch labels through format-aware `rstr`/`rope` values before rendering. `rich` and `utf8` use `🔒` for level `1` and `🔒🔒` for level `2`; `plain` and `text` use ASCII markers `[cat-lock:1]` and `[cat-lock:2]`; JSON never uses display glyphs or marker text.
 
 Set, inspect, or clear a cat-lock with:
 
@@ -179,11 +179,17 @@ sprig cat-lock ops/ --clear
 
 `sprig lf -f json` emits a sprig-owned DTO envelope instead of decorated labels. The envelope carries the listed `scope`, that scope's numeric `cat_lock`, and row objects with stable `key`, `value`, `kind`, and numeric `cat_lock` fields. Grouped listings use `groups`, each with its own `scope`, `cat_lock`, and `rows`.
 
-`sprig cat -f json` uses the global output-format flag after the command name and emits JSON instead of markdown. Lowercase `-f` is always format selection; it is not cat force.
+`sprig cat -f json` uses the global output-format flag after the command name and emits JSON instead of markdown. Lowercase `-f` is always format selection; it is not cat force. Lowercase `-ff` is not a force form; use uppercase `-FF` for force level `2`.
 
-Unforced `sprig cat` is blocked by cat-lock levels `1` and `2` and emits `cat-locked`. `sprig cat -F` and `sprig cat --force` use force level `1`: they pass level `1` locks and still block on level `2`. `sprig cat -FF` uses force level `2` and passes level `2` locks. Forced `cat` output marks locked branch headings with the same format-aware branch labels.
+Unforced `sprig cat` is blocked by cat-lock levels `1` and `2` and emits `cat-locked`. `sprig cat -F` and `sprig cat --force` use force level `1`: they perform a temporary read-time unlock for the current `cat` invocation, pass level `1` locks, and still block on level `2`. `sprig cat -FF` uses force level `2` and performs a temporary read-time unlock that passes level `2` locks for the current `cat` invocation. A forced `cat` invocation does not clear, lower, remove, or mutate persistent cat-lock metadata; persistent lock removal is `sprig cat-lock <path> --clear` or setting lock level `0`. Forced `cat` output marks locked branch headings with the same format-aware branch labels.
 
 `_sprig` is hidden reserved internal cat-lock state only. Do not use `_sprig` as user content, and do not treat it as a public metadata schema.
+
+```
+sprig cat ops/ --depth 1
+sprig cat ops/ --depth 2 -F
+```
+`--depth <n>` limits subtree rendering depth. `n=1` renders the target's own value plus its immediate children's values only (no grandchildren); `n=2` additionally includes grandchildren, and so on. Omitting `--depth` renders the full subtree, unchanged from prior behavior. Depth limiting composes with cat-lock/`-F` semantics: a depth-limited `cat` on a locked branch is still blocked without sufficient force, and forcing through a lock does not widen the depth limit.
 
 ---
 
@@ -251,6 +257,8 @@ Move a branch and all descendants to `_trash`. Trailing `/` is required — prev
 
 `_trash` is the reserved archive branch. `sprig rm _trash/<entry>` permanently removes an archived leaf, `sprig rm _trash/<entry>/` permanently removes an archived branch, and `sprig rm _trash/` empties the archive branch. Only exact `_trash` paths have this behavior; normal keys such as `_trashcan` are archived normally.
 
+Treat `_trash` as the user's recovery surface. Do not empty it unless the user explicitly requests permanent removal.
+
 Move a leaf or branch. Ten forms — pick the one that matches your intent:
 
 | Form | Container | Result key | Position |
@@ -269,6 +277,22 @@ Move a leaf or branch. Ten forms — pick the one that matches your intent:
 Rule: `^` splits the last segment into `[newname]^[anchor]`. Left absent = keep basename. Right absent = head-insert. No `^` and no trailing slash = exact relocate (dst must not exist; use to rename in place or move cross-container with rename).
 
 `-l <0|1|2>` or `--lock-level <0|1|2>` applies after a successful move to the actual destination branch. Level `1` or `2` sets the branch cat-lock; level `0` clears it. If the moved destination is absent or a leaf, the lock-level flag is rejected.
+
+---
+
+### status
+
+```
+sprig status
+sprig status --sources ./catalog-source
+sprig -f json status
+```
+
+One bounded store health report, honoring the global `--format` flag (`text`/`plain`/`rich`/`utf8` render as headed sections; `json` emits a single report object). Never mutates the store and never takes the store lock. Reports:
+
+- **store**: store path, total file size in bytes, `_trash` size in bytes, and the trash-to-total size ratio (JSON serialization byte size, not disk block size).
+- **roots**: for each root branch (`_`-prefixed roots like `_trash` excluded, matching `lf`), its kind, immediate child-entry count, and cat-lock level.
+- **catalog-drift** (only when `--sources <dir>` is given): for each `ops/<name>`, `templates`, and `guides/<name>` branch that has a `source/imported-at` and `source/path`, compares the recorded import timestamp against the mtime of `<dir>/<source/path>`. Each row reports `stale` (source file is newer than the recorded import), `current`, `source-missing` (no file at the resolved path), or `imported-at-unparseable`. Entries without `source` metadata are skipped, not reported.
 
 ---
 
@@ -475,19 +499,19 @@ sprig mv working/urgent-fix done/urgent-fix-@^   # archive completed head item
 
 ---
 
-### Lease / stale-claim detection
+### State-based active work
 
-Encode the claim timestamp in the key name. Orchestrator detects abandoned work by checking age of the oldest `leased/` entry.
+Move work between lifecycle buckets to express state. The bucket is the primary signal; optional timestamp markers are ordinary user-authored keys.
 
 ```sh
-sprig mv queue/task-1 leased/task-1-@
-# → leased/task-1-260506-093000
+sprig mv queue/task-1 working/ ! working/task-1/claimed-at/@=""
+# task-1 is now active; the marker is optional and collision-safe
 
-# if the leasing agent dies, orchestrator reclaims:
-sprig mv leased/task-1-260506-093000 queue/task-1
+sprig mv working/task-1 needs-attention/
+# explicit state move for work that needs orchestration review
 ```
 
-The timestamp in the key is the lease receipt — no separate heartbeat key needed.
+Use `lf` or scoped `cat` to inspect active buckets. The tool does not infer abandonment from clocks or worker identity.
 
 ---
 
@@ -709,6 +733,19 @@ sprig templates/task/closure/update-changelog="Add entry under Unreleased in CHA
 
 Use `SPRIG_STORE` only when you intentionally need a non-default store for isolation, tests, or cross-repo tooling. If unset, `sprig` operates on `.sprig.json`.
 
+### SPRIG_WRITE_SCOPE
+
+```sh
+export SPRIG_WRITE_SCOPE="todos:working"
+sprig todos/task-1="queued"        # ok — under an allowed prefix
+sprig mv todos/task-1 working/     # ok — both src and dst are under allowed prefixes
+sprig done/task-1="nope"           # fails: write-scope-denied
+```
+
+When set, `SPRIG_WRITE_SCOPE` is a colon-separated list of store-path prefixes. Every mutating command (`md`, `prop` set-form, `mv`, `cp`, `rm`, `cat-lock` set/clear) must have its target path(s) fall under at least one allowed prefix; `mv`/`cp` check both `src` and the resolved `dst`. A violation hard-fails with a one-line `write-scope-denied` error naming the offending path and the allowed scopes, exits non-zero, and leaves the store untouched. Reads (`lf`, `cat`, `status`, property reads, `cat-lock` inspection) are always unrestricted, regardless of this variable. Unset (the default), behavior is unchanged.
+
+Use this to sandbox an agent to a subtree of the store — for example, restricting a worker to only touch its own `working/<agent-id>/` branch.
+
 ## Store Value Shape for Tabular Listing
 
 `sprig lf` lists store entries showing each entry's key and value. Short, single-line values display cleanly; long or multi-line values produce wide rows that may wrap or look awkward in narrow terminals.
@@ -722,6 +759,6 @@ my-thing/_doc     "Long-form description goes here, with newlines\nand bullets a
 
 `sprig lf my-thing/_doc` shows just that child; `sprig cat my-thing` returns the whole subtree as markdown when you want the full content.
 
-This is a store-shape recommendation, not a tool restriction. `sprig lf` displays whatever you put in a node's value; structuring long content as a child node simply produces better tabular output.
+This is store-shape guidance, not a tool restriction. `sprig lf` displays whatever you put in a node's value; structuring long content as a child node simply produces better tabular output.
 
 `sprig lf` defaults to `-t md-table` and detects a trailing `/` on LIKE patterns to descend one level into matched nodes, rendering one labeled markdown table per match. Render width and clip behavior comes from `render walk` (see `nu-lib/lib/render-spec.md` § TTY vs Non-TTY Output Contract) — TTY width when interactive, natural widths when piped. Set `FORCE_TTY=1` to force TTY rendering when stdout would otherwise be captured.
